@@ -1,0 +1,647 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>QABY — UI Element Engine</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet"/>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+  :root {
+    --bg:        #07080f;
+    --bg2:       #0d0f1c;
+    --bg3:       #12152a;
+    --border:    rgba(255,255,255,0.06);
+    --border2:   rgba(139,92,246,0.25);
+    --text:      #e2e4f0;
+    --text-dim:  #6b7280;
+    --text-muted:#3d4466;
+    --purple:    #8b5cf6;
+    --purple2:   #a78bfa;
+    --cyan:      #22d3ee;
+    --green:     #34d399;
+    --red:       #f87171;
+    --yellow:    #fbbf24;
+    --radius:    12px;
+    --radius-lg: 18px;
+  }
+
+  html, body { height: 100%; overflow: hidden; background: var(--bg); color: var(--text); font-family: 'Inter', sans-serif; }
+
+  /* ── Layout ── */
+  .app {
+    display: grid;
+    grid-template-columns: 1fr 420px;
+    grid-template-rows: 52px 1fr;
+    height: 100vh;
+  }
+
+  /* ── Top bar ── */
+  .topbar {
+    grid-column: 1 / -1;
+    display: flex; align-items: center; gap: 14px;
+    padding: 0 20px;
+    background: var(--bg2);
+    border-bottom: 1px solid var(--border);
+    position: relative;
+  }
+  .topbar-logo {
+    display: flex; align-items: center; gap: 8px;
+    font-weight: 700; font-size: 15px; letter-spacing: -0.3px;
+    color: var(--purple2);
+    white-space: nowrap;
+  }
+  .topbar-logo svg { width: 22px; height: 22px; }
+  .url-bar {
+    flex: 1;
+    display: flex; align-items: center; gap: 8px;
+    background: var(--bg3);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 0 12px;
+    height: 32px;
+    transition: border-color 0.2s;
+  }
+  .url-bar:focus-within { border-color: var(--border2); }
+  .url-bar input {
+    flex: 1; border: none; background: transparent; outline: none;
+    color: var(--text); font-family: 'JetBrains Mono', monospace; font-size: 12px;
+  }
+  .url-bar input::placeholder { color: var(--text-muted); }
+  .btn-go {
+    height: 24px; padding: 0 12px; border-radius: 6px;
+    background: var(--purple); border: none; cursor: pointer;
+    color: white; font-size: 12px; font-weight: 600;
+    transition: background 0.15s, transform 0.1s;
+  }
+  .btn-go:hover { background: var(--purple2); }
+  .btn-go:active { transform: scale(0.97); }
+
+  .btn-icon {
+    width: 24px; height: 24px; border-radius: 6px;
+    background: transparent; border: 1px solid var(--border); cursor: pointer;
+    color: var(--text-muted); display: flex; align-items: center; justify-content: center;
+    transition: all 0.15s;
+  }
+  .btn-icon:hover { background: var(--border); color: var(--text); }
+  .btn-icon:active { transform: scale(0.95); }
+  .btn-icon svg { width: 14px; height: 14px; }
+
+  .status-dot {
+    width: 8px; height: 8px; border-radius: 50%;
+    background: var(--text-muted); flex-shrink: 0;
+    transition: background 0.3s;
+  }
+  .status-dot.connected  { background: var(--green); box-shadow: 0 0 6px var(--green); }
+  .status-dot.loading    { background: var(--yellow); animation: pulse 0.8s infinite; }
+
+  .dry-run-toggle {
+    display: flex; align-items: center; gap: 6px;
+    font-size: 12px; color: var(--text-dim); cursor: pointer;
+    white-space: nowrap;
+  }
+  .dry-run-toggle input { accent-color: var(--cyan); width: 14px; height: 14px; cursor: pointer; }
+
+  /* ── Browser preview ── */
+  .preview-panel {
+    display: flex; flex-direction: column;
+    background: var(--bg);
+    border-right: 1px solid var(--border);
+    overflow: hidden;
+    position: relative;
+  }
+  .preview-chrome {
+    display: flex; align-items: center; gap: 6px;
+    padding: 8px 12px;
+    background: var(--bg2);
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+  .chrome-dot { width: 10px; height: 10px; border-radius: 50%; }
+  .chrome-dot.red    { background: #ff5f57; }
+  .chrome-dot.yellow { background: #ffbd2e; }
+  .chrome-dot.green  { background: #28ca41; }
+  .current-url {
+    flex: 1; font-family: 'JetBrains Mono', monospace; font-size: 11px;
+    color: var(--text-dim); background: var(--bg3);
+    padding: 3px 10px; border-radius: 5px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .preview-screen {
+    flex: 1; overflow: hidden; position: relative;
+    background: #1a1b2e;
+    display: flex; align-items: center; justify-content: center;
+  }
+  #screenshot {
+    width: 100%; height: 100%;
+    object-fit: contain;
+    display: none;
+    image-rendering: -webkit-optimize-contrast;
+  }
+  .preview-placeholder {
+    display: flex; flex-direction: column; align-items: center; gap: 16px;
+    color: var(--text-muted);
+  }
+  .preview-placeholder svg { width: 56px; height: 56px; opacity: 0.4; }
+  .preview-placeholder p { font-size: 13px; }
+
+  .loading-overlay {
+    position: absolute; inset: 0;
+    background: rgba(7,8,15,0.7);
+    display: none; align-items: center; justify-content: center;
+    backdrop-filter: blur(2px);
+    z-index: 10;
+  }
+  .loading-overlay.active { display: flex; }
+  .spinner {
+    width: 38px; height: 38px;
+    border: 3px solid var(--border);
+    border-top-color: var(--purple);
+    border-radius: 50%;
+    animation: spin 0.7s linear infinite;
+  }
+
+  /* ── Highlight flash on new screenshot ── */
+  @keyframes flash { 0%,100% { opacity:1 } 50% { opacity:0.7 } }
+  .screenshot-flash { animation: flash 0.25s ease; }
+
+  /* ── Chat panel ── */
+  .chat-panel {
+    display: flex; flex-direction: column;
+    background: var(--bg2);
+    overflow: hidden;
+  }
+  .chat-header {
+    padding: 14px 18px 12px;
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+  .chat-header h2 { font-size: 14px; font-weight: 600; color: var(--text); }
+  .chat-header p  { font-size: 11px; color: var(--text-muted); margin-top: 2px; }
+
+  .messages {
+    flex: 1; overflow-y: auto; padding: 14px 14px 4px;
+    display: flex; flex-direction: column; gap: 10px;
+    scroll-behavior: smooth;
+  }
+  .messages::-webkit-scrollbar { width: 4px; }
+  .messages::-webkit-scrollbar-track { background: transparent; }
+  .messages::-webkit-scrollbar-thumb { background: var(--border); border-radius: 4px; }
+
+  /* ── Message types ── */
+  .msg {
+    display: flex; flex-direction: column; gap: 3px;
+    animation: slideup 0.2s ease;
+  }
+  @keyframes slideup { from { opacity:0; transform: translateY(8px); } to { opacity:1; transform: translateY(0); } }
+
+  .msg-system {
+    align-self: center;
+    font-size: 11px; color: var(--text-muted);
+    padding: 2px 10px; border-radius: 20px;
+    background: var(--bg3); border: 1px solid var(--border);
+  }
+
+  .msg-user {
+    align-self: flex-end; max-width: 88%;
+  }
+  .msg-user .bubble {
+    background: linear-gradient(135deg, #6d28d9, #7c3aed);
+    color: white; padding: 9px 14px; border-radius: 14px 14px 4px 14px;
+    font-size: 13px; line-height: 1.4; word-break: break-word;
+    box-shadow: 0 4px 12px rgba(109,40,217,0.35);
+  }
+  .msg-user .time { font-size: 10px; color: var(--text-muted); text-align: right; margin-top: 2px; }
+
+  .msg-result {
+    align-self: flex-start; max-width: 96%;
+  }
+  .msg-result .card {
+    border-radius: 14px 14px 14px 4px;
+    padding: 10px 14px; font-size: 12.5px; line-height: 1.5;
+    border-left: 3px solid;
+  }
+  .msg-result.success .card { border-color: var(--green);  background: rgba(52,211,153,0.07); }
+  .msg-result.error   .card { border-color: var(--red);    background: rgba(248,113,113,0.07); }
+  .msg-result.ask_user .card { border-color: var(--yellow); background: rgba(251,191,36,0.07); }
+  .msg-result.dry_run .card  { border-color: var(--cyan);  background: rgba(34,211,238,0.07); }
+
+  .result-header {
+    display: flex; align-items: center; gap: 7px;
+    font-weight: 600; margin-bottom: 5px; font-size: 12px;
+  }
+  .badge {
+    padding: 1px 7px; border-radius: 20px; font-size: 10px; font-weight: 700;
+    text-transform: uppercase; letter-spacing: 0.05em;
+  }
+  .badge.success  { background: rgba(52,211,153,0.2); color: var(--green); }
+  .badge.error    { background: rgba(248,113,113,0.2); color: var(--red); }
+  .badge.ask_user { background: rgba(251,191,36,0.2);  color: var(--yellow); }
+  .badge.dry_run  { background: rgba(34,211,238,0.2);  color: var(--cyan); }
+
+  .result-row { display: flex; gap: 6px; margin-top: 2px; color: var(--text-dim); font-size: 11.5px; }
+  .result-row strong { color: var(--text); font-weight: 500; }
+  .confidence-bar {
+    display: inline-block; height: 3px; border-radius: 2px;
+    background: var(--border); width: 60px; vertical-align: middle; margin-left: 4px; position: relative; overflow: hidden;
+  }
+  .confidence-bar-fill { position: absolute; left: 0; top: 0; height: 100%; border-radius: 2px; background: var(--green); }
+
+  .msg-log { align-self: flex-start; }
+  .msg-log span {
+    font-family: 'JetBrains Mono', monospace; font-size: 10.5px;
+    color: var(--text-muted); display: block;
+  }
+  .msg-log span.error { color: var(--red); }
+  .msg-log span.success { color: var(--green); }
+
+  /* ── Input area ── */
+  .chat-input-area {
+    padding: 12px 14px;
+    border-top: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+  .input-row {
+    display: flex; gap: 8px; align-items: flex-end;
+  }
+  .input-wrap {
+    flex: 1; position: relative;
+    background: var(--bg3); border: 1px solid var(--border);
+    border-radius: 12px; overflow: hidden;
+    transition: border-color 0.2s;
+  }
+  .input-wrap:focus-within { border-color: var(--border2); }
+  #nlp-input {
+    width: 100%; padding: 10px 14px;
+    background: transparent; border: none; outline: none;
+    color: var(--text); font-size: 13px; font-family: 'Inter', sans-serif;
+    resize: none; max-height: 100px; line-height: 1.45;
+  }
+  #nlp-input::placeholder { color: var(--text-muted); }
+  .hint-chips {
+    display: flex; gap: 5px; flex-wrap: wrap;
+    padding: 0 10px 8px;
+  }
+  .chip {
+    font-size: 10px; padding: 2px 8px; border-radius: 20px;
+    background: var(--bg); border: 1px solid var(--border);
+    color: var(--text-muted); cursor: pointer;
+    transition: border-color 0.15s, color 0.15s;
+  }
+  .chip:hover { border-color: var(--purple); color: var(--purple2); }
+  .send-btn {
+    width: 40px; height: 40px; border-radius: 10px;
+    background: linear-gradient(135deg, #6d28d9, #7c3aed);
+    border: none; cursor: pointer; display: flex; align-items: center; justify-content: center;
+    flex-shrink: 0; transition: transform 0.1s, opacity 0.2s;
+    box-shadow: 0 4px 12px rgba(109,40,217,0.4);
+  }
+  .send-btn:hover { transform: scale(1.06); }
+  .send-btn:active { transform: scale(0.95); }
+  .send-btn:disabled { opacity: 0.4; cursor: not-allowed; transform: none; }
+  .send-btn svg { width: 17px; height: 17px; color: white; }
+
+  /* ── Animations ── */
+  @keyframes spin  { to { transform: rotate(360deg); } }
+  @keyframes pulse { 0%,100% { opacity:1 } 50% { opacity:0.4 } }
+
+  .typing-indicator {
+    display: none; align-self: flex-start; padding: 8px 14px;
+    background: var(--bg3); border-radius: 14px; border-left: 3px solid var(--purple);
+  }
+  .typing-indicator.active { display: flex; gap: 4px; align-items: center; }
+  .typing-indicator span {
+    width: 6px; height: 6px; border-radius: 50%; background: var(--purple2);
+    animation: bounce 1s infinite;
+  }
+  .typing-indicator span:nth-child(2) { animation-delay: 0.15s; }
+  .typing-indicator span:nth-child(3) { animation-delay: 0.3s; }
+  @keyframes bounce { 0%,80%,100% { transform: scale(1); opacity:0.5; } 40% { transform: scale(1.3); opacity:1; } }
+</style>
+</head>
+<body>
+<div class="app">
+
+  <!-- Top bar -->
+  <header class="topbar">
+    <div class="topbar-logo">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/>
+      </svg>
+      QABY
+    </div>
+    <div class="url-bar">
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#6b7280" stroke-width="2">
+        <circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>
+      </svg>
+      <input id="url-input" type="text" placeholder="Enter URL  (e.g. https://github.com/login)" autocomplete="off" spellcheck="false"/>
+      <button class="btn-icon" id="btn-refresh" title="Refresh Page">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 2v6h-6"/><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
+      </button>
+      <button class="btn-go" id="btn-go">Go</button>
+    </div>
+    <label class="dry-run-toggle">
+      <input type="checkbox" id="dry-run-toggle"/> Dry run
+    </label>
+    <div class="status-dot" id="status-dot" title="Disconnected"></div>
+  </header>
+
+  <!-- Browser preview -->
+  <section class="preview-panel">
+    <div class="preview-chrome">
+      <div class="chrome-dot red"></div>
+      <div class="chrome-dot yellow"></div>
+      <div class="chrome-dot green"></div>
+      <div class="current-url" id="current-url">about:blank</div>
+    </div>
+    <div class="preview-screen">
+      <img id="screenshot" alt="Browser preview"/>
+      <div class="preview-placeholder" id="placeholder">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+          <rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/>
+        </svg>
+        <p>Enter a URL above to open the browser</p>
+      </div>
+      <div class="loading-overlay" id="loading-overlay">
+        <div class="spinner"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Chat panel -->
+  <aside class="chat-panel">
+    <div class="chat-header">
+      <h2>NLP Command Interface</h2>
+      <p>Type natural language instructions — the AI does the rest</p>
+    </div>
+
+    <div class="messages" id="messages">
+      <div class="msg msg-system">Type a URL above to start, then chat below</div>
+    </div>
+
+    <div class="typing-indicator" id="typing">
+      <span></span><span></span><span></span>
+      <span style="font-size:11px;color:#6b7280;margin-left:4px;">Pipeline running…</span>
+    </div>
+
+    <div class="chat-input-area">
+      <div class="input-row">
+        <div class="input-wrap">
+          <textarea id="nlp-input" rows="1" placeholder='e.g. "type admin in the username field"' disabled></textarea>
+          <div class="hint-chips" id="hint-chips">
+            <span class="chip" data-hint="click the login button">click login</span>
+            <span class="chip" data-hint="type my username in the email field">type email</span>
+            <span class="chip" data-hint="click the sign in button">sign in</span>
+            <span class="chip" data-hint="click the search button">search</span>
+            <span class="chip" data-hint="click the submit button">submit</span>
+          </div>
+        </div>
+        <button class="send-btn" id="send-btn" disabled title="Send (Enter)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M22 2L11 13"/><path d="M22 2L15 22 11 13 2 9l20-7z"/>
+          </svg>
+        </button>
+      </div>
+    </div>
+  </aside>
+
+</div>
+
+<script>
+// ── State ─────────────────────────────────────────────────────────────────────
+let ws = null;
+let isLoading = false;
+let pageLoaded = false;
+
+const $ = id => document.getElementById(id);
+const msgs    = $('messages');
+const input   = $('nlp-input');
+const sendBtn = $('send-btn');
+const urlInput = $('url-input');
+
+// ── WebSocket ─────────────────────────────────────────────────────────────────
+function connect() {
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  ws = new WebSocket(`${proto}://${location.host}`);
+
+  ws.onopen = () => {
+    setStatus('connected');
+    appendSystem('Connected to UI Engine server');
+  };
+
+  ws.onclose = () => {
+    setStatus('disconnected');
+    appendSystem('Disconnected — refresh to reconnect');
+    pageLoaded = false;
+    setInputEnabled(false);
+    setTimeout(connect, 3000);
+  };
+
+  ws.onerror = () => {};
+
+  ws.onmessage = (e) => {
+    const msg = JSON.parse(e.data);
+
+    if (msg.type === 'screenshot') {
+      showScreenshot(msg.data);
+    }
+    if (msg.type === 'url_update') {
+      $('current-url').textContent = msg.url;
+    }
+    if (msg.type === 'loading') {
+      setLoading(msg.loading);
+    }
+    if (msg.type === 'ready') {
+      appendSystem(msg.message);
+    }
+    if (msg.type === 'opened') {
+      pageLoaded = true;
+      setInputEnabled(true);
+      appendSystem(`✓ Page open: ${msg.url}`);
+    }
+    if (msg.type === 'closed') {
+      pageLoaded = false;
+      setInputEnabled(false);
+      $('screenshot').style.display = 'none';
+      $('placeholder').style.display = 'flex';
+    }
+    if (msg.type === 'log') {
+      appendLog(msg.message, msg.level);
+    }
+    if (msg.type === 'result') {
+      appendResult(msg.result);
+    }
+  };
+}
+
+function wsSend(obj) {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(obj));
+  }
+}
+
+// ── UI helpers ────────────────────────────────────────────────────────────────
+function setStatus(s) {
+  const dot = $('status-dot');
+  dot.className = 'status-dot ' + s;
+}
+
+function setLoading(on) {
+  isLoading = on;
+  $('loading-overlay').classList.toggle('active', on);
+  $('typing').classList.toggle('active', on);
+  sendBtn.disabled = on || !pageLoaded;
+  if (on) setStatus('loading');
+  else    setStatus('connected');
+}
+
+function setInputEnabled(on) {
+  input.disabled = !on;
+  sendBtn.disabled = !on;
+  if (on) input.focus();
+}
+
+function showScreenshot(b64) {
+  const img = $('screenshot');
+  img.src = 'data:image/jpeg;base64,' + b64;
+  img.style.display = 'block';
+  $('placeholder').style.display = 'none';
+  img.classList.remove('screenshot-flash');
+  void img.offsetWidth;
+  img.classList.add('screenshot-flash');
+}
+
+function now() {
+  return new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+function scrollBottom() {
+  msgs.scrollTop = msgs.scrollHeight;
+}
+
+function appendSystem(text) {
+  const div = document.createElement('div');
+  div.className = 'msg msg-system';
+  div.textContent = text;
+  msgs.appendChild(div);
+  scrollBottom();
+}
+
+function appendLog(text, level = 'info') {
+  const div = document.createElement('div');
+  div.className = 'msg msg-log';
+  const span = document.createElement('span');
+  span.className = level;
+  span.textContent = '› ' + text;
+  div.appendChild(span);
+  msgs.appendChild(div);
+  scrollBottom();
+}
+
+function appendUserMsg(text) {
+  const div = document.createElement('div');
+  div.className = 'msg msg-user';
+  div.innerHTML = `<div class="bubble">${escHtml(text)}</div><div class="time">${now()}</div>`;
+  msgs.appendChild(div);
+  scrollBottom();
+}
+
+function appendResult(result) {
+  const status = result.status ?? 'error';
+  const icons  = { success: '✓', error: '✗', ask_user: '⚠', dry_run: '◎' };
+  const icon   = icons[status] ?? '·';
+
+  let body = '';
+
+  if (result.element) {
+    const pct  = result.confidence != null ? Math.round(result.confidence * 100) : null;
+    body += `<div class="result-row"><strong>Element:</strong> <code style="font-family:monospace;color:#a5b4fc">${escHtml(result.element)}</code></div>`;
+    if (pct != null) {
+      body += `<div class="result-row"><strong>Confidence:</strong> ${pct}%
+        <span class="confidence-bar"><span class="confidence-bar-fill" style="width:${pct}%"></span></span></div>`;
+    }
+    if (result.reason) {
+      body += `<div class="result-row"><strong>Reason:</strong> ${escHtml(result.reason)}</div>`;
+    }
+  }
+  if (result.action)  body += `<div class="result-row"><strong>Action:</strong> ${escHtml(result.action)}</div>`;
+  if (result.value)   body += `<div class="result-row"><strong>Value:</strong> ${escHtml(result.value)}</div>`;
+  if (result.message) body += `<div class="result-row" style="color:var(--text-muted)">${escHtml(result.message)}</div>`;
+  if (result.hint)    body += `<div class="result-row"><strong>Hint:</strong> ${escHtml(result.hint)}</div>`;
+  if (result.elapsed) body += `<div class="result-row" style="color:var(--text-muted);margin-top:4px">${result.elapsed}ms</div>`;
+
+  const div = document.createElement('div');
+  div.className = `msg msg-result ${status}`;
+  div.innerHTML = `<div class="card">
+    <div class="result-header">
+      <span class="badge ${status}">${icon} ${status.replace('_',' ')}</span>
+    </div>
+    ${body}
+  </div>`;
+  msgs.appendChild(div);
+  scrollBottom();
+}
+
+function escHtml(str) {
+  return String(str ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+// ── URL go ────────────────────────────────────────────────────────────────────
+function goUrl() {
+  const url = urlInput.value.trim();
+  if (!url || isLoading) return;
+  wsSend({ type: 'open', url });
+}
+
+$('btn-go').addEventListener('click', goUrl);
+urlInput.addEventListener('keydown', e => { if (e.key === 'Enter') goUrl(); });
+
+// User requested manual refresh button
+$('btn-refresh').addEventListener('click', () => {
+  if (isLoading || !pageLoaded) return;
+  wsSend({ type: 'refresh' });
+});
+
+// ── Send NLP ──────────────────────────────────────────────────────────────────
+function sendInstruction() {
+  const instruction = input.value.trim();
+  if (!instruction || isLoading || !pageLoaded) return;
+  const dryRun = $('dry-run-toggle').checked;
+  appendUserMsg(instruction);
+  wsSend({ type: 'step', instruction, dryRun });
+  input.value = '';
+  autoResize();
+}
+
+sendBtn.addEventListener('click', sendInstruction);
+
+input.addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    sendInstruction();
+  }
+});
+
+// ── Auto-resize textarea ──────────────────────────────────────────────────────
+function autoResize() {
+  input.style.height = 'auto';
+  input.style.height = Math.min(input.scrollHeight, 100) + 'px';
+}
+input.addEventListener('input', autoResize);
+
+// ── Hint chips ────────────────────────────────────────────────────────────────
+document.querySelectorAll('.chip').forEach(chip => {
+  chip.addEventListener('click', () => {
+    input.value = chip.dataset.hint;
+    input.focus();
+    autoResize();
+  });
+});
+
+// ── Boot ──────────────────────────────────────────────────────────────────────
+connect();
+</script>
+</body>
+</html>
