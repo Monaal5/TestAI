@@ -3,7 +3,7 @@ import { openUrl, runStep, closeBrowser } from '../src/orchestrator.js';
 
 async function runTests() {
   console.log("=======================================");
-  console.log("Running QABY E2E Test on GitHub Login");
+  console.log("Running TestPilotAI E2E Test on GitHub Login");
   console.log("=======================================\n");
 
   try {

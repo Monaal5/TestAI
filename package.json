@@ -1,7 +1,7 @@
 {
-  "name": "qaby-ui-element-engine",
+  "name": "testpilotai",
   "version": "1.0.0",
-  "description": "UI Element Identification Engine — 10-stage browser automation pipeline with GPT-4o Mini semantic resolution",
+  "description": "TestPilotAI — 9-stage AI browser automation and UI element identification engine",
   "type": "module",
   "main": "src/orchestrator.js",
   "scripts": {
@@ -12,6 +12,7 @@
     "lint": "eslint src/ demo/ --ext .js"
   },
   "dependencies": {
+    "@google/genai": "^3.6.1",
     "@langchain/core": "^1.1.32",
     "@langchain/openai": "^1.2.13",
     "chalk": "^5.3.0",

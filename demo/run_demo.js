@@ -1,5 +1,5 @@
 // demo/run_demo.js
-// Interactive demo runner for the UI Element Identification Engine
+// Interactive demo runner for TestPilotAI
 // Usage: node demo/run_demo.js
 // Prompts for a URL and instruction, then runs the full pipeline.
 
@@ -21,9 +21,9 @@ const PRESETS = [
 
 function printHeader() {
   console.log('\n' + chalk.bold.cyan('╔══════════════════════════════════════════════════════════════╗'));
-  console.log(chalk.bold.cyan('║') + chalk.bold.white('     UI Element Identification Engine — Interactive Demo     ') + chalk.bold.cyan('║'));
+  console.log(chalk.bold.cyan('║') + chalk.bold.white('          TestPilotAI — Interactive Demo Runner             ') + chalk.bold.cyan('║'));
   console.log(chalk.bold.cyan('╚══════════════════════════════════════════════════════════════╝'));
-  console.log(chalk.gray('  9-stage pipeline · GPT-4o Mini · Playwright Chromium\n'));
+  console.log(chalk.gray('  9-stage pipeline · Gemini 4 Hydrogen · Playwright Chromium\n'));
 }
 
 function printResult(result) {
@@ -76,8 +76,8 @@ async function main() {
   printHeader();
 
   // Check for API key
-  if (!process.env.OPENAI_API_KEY || process.env.OPENAI_API_KEY.startsWith('sk-...')) {
-    console.log(chalk.yellow('⚠  OPENAI_API_KEY not set — running in DRY RUN mode (Stage 6 will be skipped)\n'));
+  if (!process.env.GEMINI_API_KEY || process.env.GEMINI_API_KEY === 'your_gemini_api_key_here') {
+    console.log(chalk.yellow('⚠  GEMINI_API_KEY not set — running in DRY RUN mode (Stage 6 will be skipped)\n'));
   }
 
   // Show preset menu

@@ -20,7 +20,7 @@ const ask = (q) => new Promise(resolve => rl.question(q, resolve));
 
 function printBanner() {
   console.log('\n' + chalk.bold.magenta('╔══════════════════════════════════════════════════════════════╗'));
-  console.log(chalk.bold.magenta('║') + chalk.bold.white('        UI Engine — Multi-Step Interactive Mode             ') + chalk.bold.magenta('║'));
+  console.log(chalk.bold.magenta('║') + chalk.bold.white('      TestPilotAI — Multi-Step Interactive Mode            ') + chalk.bold.magenta('║'));
   console.log(chalk.bold.magenta('╚══════════════════════════════════════════════════════════════╝'));
   console.log(chalk.gray('  Type NLP commands one at a time. Browser stays open between steps.\n'));
   console.log(chalk.cyan('  Commands:'));

@@ -1,4 +1,4 @@
-# UI Element Identification Engine — Implementation Plan
+# TestPilotAI — Implementation Plan
 
 ## Architecture Overview
 

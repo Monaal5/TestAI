@@ -1,4 +1,4 @@
-# QABY — Pipeline Layers Explained
+# TestPilotAI — Pipeline Layers Explained
 
 > **A trace-level walkthrough of every layer that runs on each instruction.**
 > Cross-referenced with real log output so you can see exactly what fires and why.

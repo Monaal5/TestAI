@@ -1,37 +1,47 @@
 // src/pipeline/stage6_resolver.js
-// Stage 6 — LLM Semantic Resolution (LAST RESORT only)
+// Stage 6 — LLM Semantic Resolution via Gemini Interactions API (@google/genai)
 //
 // Called ONLY after all cache layers, fast-paths, and Stage 5 heuristics fail.
-// Now explicitly requests:
-//   1. rejected_uids[] — elements considered but rejected (for negative fingerprinting)
-//   2. The LLM is instructed that confidence < 0.70 → return CASE C, not a guess
+// Uses ai.interactions.create({ model: "gemini-4-hydrogen", ... }) as primary,
+// with automatic failover across sibling Gemini models on temporary 503/429 spikes.
 
-import { AzureChatOpenAI } from '@langchain/openai';
-import { SYSTEM_PROMPT }    from '../prompts/system_prompt.js';
+import { GoogleGenAI } from '@google/genai';
+import { SYSTEM_PROMPT } from '../prompts/system_prompt.js';
 import { serializeCandidates } from '../utils/element_serializer.js';
 import { logger } from '../utils/logger.js';
 
-const MODEL       = process.env.OPENAI_MODEL       ?? 'gpt-4.1';
-const TEMPERATURE = parseFloat(process.env.OPENAI_TEMPERATURE ?? '0');
-const MAX_TOKENS  = parseInt(process.env.OPENAI_MAX_TOKENS    ?? '300', 10);
+const PRIMARY_MODEL = process.env.GEMINI_MODEL ?? 'gemini-4-hydrogen';
+const TEMPERATURE   = parseFloat(process.env.GEMINI_TEMPERATURE ?? '0');
+
+const FALLBACK_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-3.7-flash',
+  'gemini-3.6-flash',
+  'gemini-3.5-flash',
+];
 
 let _client = null;
+let _cachedKey = null;
+const _cooldownUntil = new Map(); // model -> timestamp ms
+
 function getClient() {
-  if (!_client) {
-    const apiKey = process.env.AZURE_OPENAI_GPT41_API_KEY;
-    if (!apiKey) throw new Error('AZURE_OPENAI_GPT41_API_KEY is not set.');
-    _client = new AzureChatOpenAI({
-      modelName: MODEL, temperature: TEMPERATURE, topP: 1,
-      frequencyPenalty: 0, presencePenalty: 0, timeout: 20000, maxRetries: 3,
-      useResponsesApi: true,
-      azureOpenAIApiInstanceName:   'qaby',
-      azureOpenAIApiDeploymentName: 'gpt-4.1',
-      azureOpenAIApiVersion:        'preview',
-      azureOpenAIApiKey:             apiKey,
-      azureOpenAIEndpoint: 'https://qaby.openai.azure.com/openai/v1/responses?api-version=preview',
-    });
+  const apiKey = (process.env.GEMINI_API_KEY ?? process.env.GOOGLE_API_KEY ?? '').trim();
+  if (!apiKey) throw new Error('GEMINI_API_KEY is not set in .env.');
+
+  if (!_client || _cachedKey !== apiKey) {
+    _client = new GoogleGenAI({ apiKey });
+    _cachedKey = apiKey;
   }
   return _client;
+}
+
+function getOrderedModels() {
+  const all = [PRIMARY_MODEL, ...FALLBACK_MODELS.filter(m => m !== PRIMARY_MODEL)];
+  const now = Date.now();
+  const ready = all.filter(m => (_cooldownUntil.get(m) ?? 0) <= now);
+  const cooling = all.filter(m => (_cooldownUntil.get(m) ?? 0) > now);
+  return [...ready, ...cooling];
 }
 
 function buildUserMessage(instruction, candidates, treeText) {
@@ -42,6 +52,62 @@ ${serializeCandidates(candidates)}
 
 TREE:
 ${treeText}`;
+}
+
+function extractJsonObject(raw) {
+  let trimmed = (raw ?? '').trim();
+  if (trimmed.startsWith('```')) {
+    trimmed = trimmed.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+  }
+  const firstBrace = trimmed.indexOf('{');
+  const lastBrace  = trimmed.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    return trimmed.slice(firstBrace, lastBrace + 1);
+  }
+  return trimmed;
+}
+
+export async function invokeGeminiRaw(systemInstruction, userMessage, timeoutMs = 15_000) {
+  const ai = getClient();
+  const models = getOrderedModels();
+  let lastErr = null;
+
+  for (const model of models) {
+    try {
+      const interaction = await ai.interactions.create(
+        {
+          model,
+          system_instruction: systemInstruction,
+          input: userMessage,
+          generation_config: {
+            temperature: TEMPERATURE,
+          },
+        },
+        { timeout: timeoutMs, maxRetries: 0 }
+      );
+      if (model !== PRIMARY_MODEL) {
+        logger.info(`[LLM] Resolved via fallback model "${model}" (${PRIMARY_MODEL} busy)`);
+      }
+      return interaction.output_text ?? '';
+    } catch (err) {
+      lastErr = err;
+      const msg = err?.message ?? String(err);
+      const isTransientOrUnsupported = /503|429|404|high demand|UNAVAILABLE|RESOURCE_EXHAUSTED|NOT_FOUND|timed out|abort/i.test(msg);
+      if (isTransientOrUnsupported) {
+        _cooldownUntil.set(model, Date.now() + 300_000);
+        logger.warn(`Model "${model}" unavailable (${msg.slice(0, 80)}), trying next fallback...`, null, 6);
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  throw lastErr ?? new Error('All Gemini models failed.');
+}
+
+async function invokeGeminiWithFallback(userMessage) {
+  const raw = await invokeGeminiRaw(SYSTEM_PROMPT, userMessage, 15_000);
+  return extractJsonObject(raw);
 }
 
 function validateResponse(parsed) {
@@ -62,7 +128,7 @@ function validateResponse(parsed) {
 }
 
 /**
- * Main Stage 6 resolver — calls the LLM.
+ * Main Stage 6 resolver — calls Gemini Interactions API.
  * Returns parsed resolution plus rejected_uids[] for negative fingerprinting.
  */
 export async function resolveElement(instruction, candidates, treeText, allElements = []) {
@@ -73,20 +139,12 @@ export async function resolveElement(instruction, candidates, treeText, allEleme
   }
 
   const userMessage = buildUserMessage(instruction, candidates, treeText);
-  logger.debug('Calling Azure LLM (LLM call)', { model: MODEL, candidates: candidates.length }, 6);
+  logger.debug('Calling Gemini Interactions API (Stage 6)', { model: PRIMARY_MODEL, candidates: candidates.length }, 6);
 
   let responseText;
   try {
-    const response = await getClient().invoke(
-      [['system', SYSTEM_PROMPT], ['user', userMessage]],
-      { response_format: { type: 'json_object' } }
-    );
-    responseText = typeof response.content === 'string'
-      ? response.content
-      : Array.isArray(response.content) && response.content[0]?.text
-        ? response.content[0].text
-        : JSON.stringify(response.content);
-    logger.debug(`Raw LLM response: ${responseText}`, null, 6);
+    responseText = await invokeGeminiWithFallback(userMessage);
+    logger.debug(`Raw Gemini response: ${responseText}`, null, 6);
   } catch (err) {
     logger.error(`LLM API call failed: ${err.message}`, null, 6);
     return { match: 'none', reason: `LLM API error: ${err.message}`, confidence: 0.0, rejected_uids: [] };

@@ -116,8 +116,12 @@ function extractKeywords(instruction) {
 }
 
 function detectActionType(instruction) {
-  const lower = instruction.toLowerCase();
+  const lower = instruction.toLowerCase().trim();
   const first = lower.split(/\s+/)[0];
+  // Treat "add phone number 9805926090" / "add email a@b.com" / "add 'John' in name" as type
+  if (first === 'add' && (/\d{3,}|@|["']/.test(lower) || /\b(phone|mobile|email|password|otp|code|pin|name|age|city|username)\b/.test(lower))) {
+    return 'type';
+  }
   if (TYPE_KEYWORDS.has(first))   return 'type';
   if (SELECT_KEYWORDS.has(first)) return 'select';
   if (CLICK_KEYWORDS.has(first))  return 'click';

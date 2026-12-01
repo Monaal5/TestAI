@@ -160,12 +160,30 @@ export async function extractDom(page) {
       const container = getNearestContainer(el);
       const { clickable, covered_by } = getClickableInfo(el);
 
+      // Inherit aria-label or nearby field label for unlabeled inputs (e.g. OTP / React Native Web)
+      let inferredAria = el.getAttribute('aria-label')?.trim() || null;
+      if (!inferredAria && (tag === 'input' || tag === 'textarea')) {
+        let p = el.parentElement;
+        for (let hop = 0; hop < 3 && p && p !== document.body; hop++, p = p.parentElement) {
+          const pAria = p.getAttribute('aria-label')?.trim();
+          if (pAria) { inferredAria = pAria; break; }
+          const prev = p.previousElementSibling;
+          if (prev && !prev.querySelector('input, textarea, select, button')) {
+            const lbl = (prev.innerText || prev.textContent || '').trim();
+            if (lbl && lbl.length >= 2 && lbl.length <= 45) { inferredAria = lbl; break; }
+          }
+        }
+      }
+
       const obj = {
-        _stableKey:       `${tag}_${Math.round(rect.left)}_${Math.round(rect.top)}_${el.textContent?.trim().substring(0, 20)}`,
+        _stableKey:       `${tag}_${Math.round(rect.left)}_${Math.round(rect.top)}_${(inferredAria || el.placeholder || el.textContent || '').trim().substring(0, 20)}`,
         tag,
-        type:             el.type || null,
+        type:             el.getAttribute('type') || el.type || null,
+        inputmode:        el.getAttribute('inputmode') || null,
+        autocomplete:     el.getAttribute('autocomplete') || null,
+        maxLength:        el.maxLength > 0 && el.maxLength < 500 ? el.maxLength : null,
         role:             el.getAttribute('role') || null,
-        aria_label:       el.getAttribute('aria-label')?.trim() || null,
+        aria_label:       inferredAria,
         aria_description: el.getAttribute('aria-describedby')
                             ? document.getElementById(el.getAttribute('aria-describedby'))?.textContent?.trim() || null
                             : null,

@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
-<title>QABY — UI Element Engine</title>
+<title>TestPilotAI — UI Automation Engine</title>
 <link rel="preconnect" href="https://fonts.googleapis.com"/>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet"/>
 <style>
@@ -224,22 +224,34 @@
     border-left: 3px solid;
   }
   .msg-result.success .card { border-color: var(--green);  background: rgba(52,211,153,0.07); }
-  .msg-result.error   .card { border-color: var(--red);    background: rgba(248,113,113,0.07); }
+  .msg-result.error   .card,
+  .msg-result.validation_failed .card { border-color: var(--red); background: rgba(248,113,113,0.07); }
   .msg-result.ask_user .card { border-color: var(--yellow); background: rgba(251,191,36,0.07); }
   .msg-result.dry_run .card  { border-color: var(--cyan);  background: rgba(34,211,238,0.07); }
+  .msg-result.plan    .card  { border-color: var(--purple); background: rgba(139,92,246,0.08); }
 
   .result-header {
-    display: flex; align-items: center; gap: 7px;
+    display: flex; align-items: center; gap: 7px; flex-wrap: wrap;
     font-weight: 600; margin-bottom: 5px; font-size: 12px;
+  }
+  .step-pill {
+    font-family: 'JetBrains Mono', monospace; font-size: 10px;
+    padding: 1px 6px; border-radius: 6px;
+    background: rgba(255,255,255,0.07); color: var(--text-dim);
+  }
+  .step-instr {
+    font-size: 11.5px; font-weight: 500; color: var(--text);
   }
   .badge {
     padding: 1px 7px; border-radius: 20px; font-size: 10px; font-weight: 700;
     text-transform: uppercase; letter-spacing: 0.05em;
   }
   .badge.success  { background: rgba(52,211,153,0.2); color: var(--green); }
-  .badge.error    { background: rgba(248,113,113,0.2); color: var(--red); }
+  .badge.error,
+  .badge.validation_failed { background: rgba(248,113,113,0.2); color: var(--red); }
   .badge.ask_user { background: rgba(251,191,36,0.2);  color: var(--yellow); }
   .badge.dry_run  { background: rgba(34,211,238,0.2);  color: var(--cyan); }
+  .badge.plan     { background: rgba(139,92,246,0.25); color: var(--purple2); }
 
   .result-row { display: flex; gap: 6px; margin-top: 2px; color: var(--text-dim); font-size: 11.5px; }
   .result-row strong { color: var(--text); font-weight: 500; }
@@ -330,7 +342,7 @@
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
         <path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/>
       </svg>
-      QABY
+      TestPilotAI
     </div>
     <div class="url-bar">
       <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#6b7280" stroke-width="2">
@@ -374,11 +386,11 @@
   <aside class="chat-panel">
     <div class="chat-header">
       <h2>NLP Command Interface</h2>
-      <p>Type natural language instructions — the AI does the rest</p>
+      <p>Give single or multiple layman-language commands at once (Shift+Enter for new line)</p>
     </div>
 
     <div class="messages" id="messages">
-      <div class="msg msg-system">Type a URL above to start, then chat below</div>
+      <div class="msg msg-system">Open a URL above (or start with "open https://..."), then type all your steps in plain English</div>
     </div>
 
     <div class="typing-indicator" id="typing">
@@ -389,12 +401,12 @@
     <div class="chat-input-area">
       <div class="input-row">
         <div class="input-wrap">
-          <textarea id="nlp-input" rows="1" placeholder='e.g. "type admin in the username field"' disabled></textarea>
+          <textarea id="nlp-input" rows="2" placeholder='e.g. "click next twice, get started, add phone 9805926090, send code, enter otp 123456 and verify"' disabled></textarea>
           <div class="hint-chips" id="hint-chips">
+            <span class="chip" data-hint="click next twice, get started, add phone number 9805926090, click send code, type 123456, click verify">full login flow</span>
             <span class="chip" data-hint="click the login button">click login</span>
             <span class="chip" data-hint="type my username in the email field">type email</span>
             <span class="chip" data-hint="click the sign in button">sign in</span>
-            <span class="chip" data-hint="click the search button">search</span>
             <span class="chip" data-hint="click the submit button">submit</span>
           </div>
         </div>
@@ -428,7 +440,8 @@ function connect() {
 
   ws.onopen = () => {
     setStatus('connected');
-    appendSystem('Connected to UI Engine server');
+    setInputEnabled(true);
+    appendSystem('Connected to TestPilotAI server');
   };
 
   ws.onclose = () => {
@@ -470,8 +483,14 @@ function connect() {
     if (msg.type === 'log') {
       appendLog(msg.message, msg.level);
     }
+    if (msg.type === 'plan') {
+      appendPlan(msg.steps, msg.plannerSource);
+    }
     if (msg.type === 'result') {
       appendResult(msg.result);
+    }
+    if (msg.type === 'batch_summary') {
+      appendBatchSummary(msg.summary);
     }
   };
 }
@@ -492,7 +511,7 @@ function setLoading(on) {
   isLoading = on;
   $('loading-overlay').classList.toggle('active', on);
   $('typing').classList.toggle('active', on);
-  sendBtn.disabled = on || !pageLoaded;
+  sendBtn.disabled = on;
   if (on) setStatus('loading');
   else    setStatus('connected');
 }
@@ -543,15 +562,39 @@ function appendLog(text, level = 'info') {
 function appendUserMsg(text) {
   const div = document.createElement('div');
   div.className = 'msg msg-user';
-  div.innerHTML = `<div class="bubble">${escHtml(text)}</div><div class="time">${now()}</div>`;
+  div.innerHTML = `<div class="bubble" style="white-space:pre-wrap">${escHtml(text)}</div><div class="time">${now()}</div>`;
+  msgs.appendChild(div);
+  scrollBottom();
+}
+
+function appendPlan(steps, plannerSource) {
+  const rows = steps.map((s, idx) =>
+    `<div class="result-row"><strong style="color:var(--purple2)">${idx + 1}.</strong> <span>${escHtml(s)}</span></div>`
+  ).join('');
+  const div = document.createElement('div');
+  div.className = 'msg msg-result plan';
+  div.innerHTML = `<div class="card">
+    <div class="result-header">
+      <span class="badge plan">⚡ Planned ${steps.length} Steps</span>
+      <span style="font-size:10.5px;color:var(--text-muted)">${escHtml(plannerSource ?? '')}</span>
+    </div>
+    ${rows}
+  </div>`;
   msgs.appendChild(div);
   scrollBottom();
 }
 
 function appendResult(result) {
   const status = result.status ?? 'error';
-  const icons  = { success: '✓', error: '✗', ask_user: '⚠', dry_run: '◎' };
+  const icons  = { success: '✓', error: '✗', validation_failed: '✗', ask_user: '⚠', dry_run: '◎' };
   const icon   = icons[status] ?? '·';
+
+  const stepTag = (result.stepIndex && result.totalSteps)
+    ? `<span class="step-pill">Step ${result.stepIndex}/${result.totalSteps}</span>`
+    : '';
+  const instrTag = result.instruction
+    ? `<span class="step-instr">${escHtml(result.instruction)}</span>`
+    : '';
 
   let body = '';
 
@@ -565,20 +608,58 @@ function appendResult(result) {
     if (result.reason) {
       body += `<div class="result-row"><strong>Reason:</strong> ${escHtml(result.reason)}</div>`;
     }
+  } else if (result.reason) {
+    body += `<div class="result-row"><strong>Reason:</strong> ${escHtml(result.reason)}</div>`;
   }
   if (result.action)  body += `<div class="result-row"><strong>Action:</strong> ${escHtml(result.action)}</div>`;
   if (result.value)   body += `<div class="result-row"><strong>Value:</strong> ${escHtml(result.value)}</div>`;
-  if (result.message) body += `<div class="result-row" style="color:var(--text-muted)">${escHtml(result.message)}</div>`;
+  if (result.warning) body += `<div class="result-row" style="color:var(--yellow)"><strong>Warning:</strong> ${escHtml(result.warning)}</div>`;
+  if (result.message) {
+    const msgColor = (status === 'error' || status === 'validation_failed') ? 'var(--red)' : (status === 'ask_user' ? 'var(--yellow)' : 'var(--text-muted)');
+    body += `<div class="result-row" style="color:${msgColor}"><strong>${status === 'success' ? 'Info' : 'Error'}:</strong> ${escHtml(result.message)}</div>`;
+  }
   if (result.hint)    body += `<div class="result-row"><strong>Hint:</strong> ${escHtml(result.hint)}</div>`;
-  if (result.elapsed) body += `<div class="result-row" style="color:var(--text-muted);margin-top:4px">${result.elapsed}ms</div>`;
+  if (result.elapsed != null) body += `<div class="result-row" style="color:var(--text-muted);margin-top:4px">${result.elapsed}ms</div>`;
 
   const div = document.createElement('div');
   div.className = `msg msg-result ${status}`;
   div.innerHTML = `<div class="card">
     <div class="result-header">
       <span class="badge ${status}">${icon} ${status.replace('_',' ')}</span>
+      ${stepTag}
+      ${instrTag}
     </div>
     ${body}
+  </div>`;
+  msgs.appendChild(div);
+  scrollBottom();
+}
+
+function appendBatchSummary(summary) {
+  const allOk = summary.failed === 0;
+  const cls   = allOk ? 'success' : (summary.passed > 0 ? 'ask_user' : 'error');
+  const icon  = allOk ? '✓' : '⚠';
+  const title = allOk
+    ? `All ${summary.total} Steps Passed`
+    : `${summary.passed}/${summary.total} Passed · ${summary.failed} Failed`;
+
+  const rows = (summary.items ?? []).map(item => {
+    const ok = item.status === 'success' || item.status === 'dry_run';
+    const mark = ok ? `<span style="color:var(--green)">✓</span>` : `<span style="color:var(--red)">✗</span>`;
+    const detail = ok
+      ? (item.value ? `<span style="color:var(--text-muted)">(${escHtml(item.action)}: ${escHtml(item.value)})</span>` : '')
+      : `<span style="color:var(--red)">— ${escHtml(item.message)}</span>`;
+    return `<div class="result-row">${mark} <strong>#${item.index}</strong> <span>${escHtml(item.step)}</span> ${detail}</div>`;
+  }).join('');
+
+  const div = document.createElement('div');
+  div.className = `msg msg-result ${cls}`;
+  div.innerHTML = `<div class="card">
+    <div class="result-header">
+      <span class="badge ${cls}">${icon} ${title}</span>
+      <span style="font-size:10.5px;color:var(--text-muted)">${summary.elapsed}ms total</span>
+    </div>
+    ${rows}
   </div>`;
   msgs.appendChild(div);
   scrollBottom();
@@ -607,7 +688,7 @@ $('btn-refresh').addEventListener('click', () => {
 // ── Send NLP ──────────────────────────────────────────────────────────────────
 function sendInstruction() {
   const instruction = input.value.trim();
-  if (!instruction || isLoading || !pageLoaded) return;
+  if (!instruction || isLoading) return;
   const dryRun = $('dry-run-toggle').checked;
   appendUserMsg(instruction);
   wsSend({ type: 'step', instruction, dryRun });
@@ -627,7 +708,7 @@ input.addEventListener('keydown', e => {
 // ── Auto-resize textarea ──────────────────────────────────────────────────────
 function autoResize() {
   input.style.height = 'auto';
-  input.style.height = Math.min(input.scrollHeight, 100) + 'px';
+  input.style.height = Math.min(input.scrollHeight, 150) + 'px';
 }
 input.addEventListener('input', autoResize);
 

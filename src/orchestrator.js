@@ -28,6 +28,7 @@ import { buildSpatialGraph }      from './pipeline/stage3_graph_builder.js';
 import { buildHierarchyTree, buildCandidateTree } from './pipeline/stage4_tree_builder.js';
 import { filterCandidates }       from './pipeline/stage5_filter.js';
 import { resolveElement }         from './pipeline/stage6_resolver.js';
+import { planInstructionSteps }   from './pipeline/step_planner.js';
 import { evaluateConfidence, GATE_DECISION } from './pipeline/stage7_confidence.js';
 import { validateBeforeExecution } from './pipeline/stage8_validator.js';
 import { executeAction }          from './pipeline/stage9_executor.js';
@@ -125,6 +126,7 @@ function propagateToAllCaches(url, instruction, resolvedEl, resolution, action, 
 
 // ── Semantic type fast-path (FP-0) ─────────────────────────────────────────────
 const SEMANTIC_TYPES = [
+  { keywords: ['verification code','otp','one-time','passcode','6-digit','6 digit'], isOtp: true },
   { keywords: ['password','passcode','pass ','secret',' pin '],              htmlType: 'password' },
   { keywords: ['email','e-mail'],                                             htmlType: 'email'    },
   { keywords: ['search'],                                                     htmlType: 'search', role: 'searchbox' },
@@ -136,11 +138,58 @@ const SEMANTIC_TYPES = [
   { keywords: ['message','comment','description','bio','note','feedback','review'], tag: 'textarea' },
 ];
 
+function inferIntendedAction(instrLower) {
+  const trimmed = instrLower.trim();
+  const first = trimmed.split(/\s+/)[0];
+  if (first === 'add' && (/\d{3,}|@|["']/.test(trimmed) || /\b(phone|mobile|email|password|otp|code|pin|name|age|city|username)\b/.test(trimmed))) {
+    return 'type';
+  }
+  if (/^(type|tupe|tyep|typ|types|enter|write|wrtie|fill|fil|input|put|paste|insert)\b/.test(trimmed)) return 'type';
+  if (/^(select|choose|pick)\s+.+\s+from\b/.test(trimmed)) return 'select';
+  return 'click';
+}
+
+function isElementCompatibleWithAction(el, intendedAction) {
+  if (!el || !el.visible || !el.enabled) return false;
+  if (intendedAction === 'type') {
+    return el.tag === 'input' || el.tag === 'textarea' || el.role === 'textbox' || el.role === 'searchbox';
+  }
+  if (intendedAction === 'click') {
+    // Do not let cache map a click command onto a text/tel/email/password/number input
+    if (el.tag === 'textarea') return false;
+    if (el.tag === 'input' && !['submit','button','checkbox','radio','reset'].includes(el.type ?? '')) return false;
+    return true;
+  }
+  return true;
+}
+
 function trySemanticType(elements, instrLower) {
-  for (const { keywords, htmlType, role, tag, ariaHints } of SEMANTIC_TYPES) {
+  const intendedAction = inferIntendedAction(instrLower);
+  // Never match a click action (e.g. "click send code") to an <input> via FP-0!
+  if (intendedAction === 'click' && /^(click|press|tap|hit|submit)\b/.test(instrLower.trim())) {
+    return null;
+  }
+
+  // Direct numeric OTP fast-path: e.g. "type 123456" when an OTP/numeric input is visible
+  if (intendedAction === 'type' && /\b\d{4,8}\b/.test(instrLower)) {
+    const otpInputs = elements.filter(e =>
+      e.visible && e.enabled && e.tag === 'input' &&
+      (e.autocomplete === 'one-time-code' || e.inputmode === 'numeric' || e.maxLength === 6 ||
+       /verification|otp|code/i.test(e.aria_label ?? '') || /otp|code/i.test(e.placeholder ?? ''))
+    );
+    if (otpInputs.length === 1) return { el: otpInputs[0], reason: 'Semantic type (otp)' };
+  }
+
+  for (const { keywords, htmlType, role, tag, ariaHints, isOtp } of SEMANTIC_TYPES) {
     if (!keywords.some(k => instrLower.includes(k))) continue;
     let matching;
-    if (tag) {
+    if (isOtp) {
+      matching = elements.filter(e =>
+        e.visible && e.enabled && e.tag === 'input' &&
+        (e.autocomplete === 'one-time-code' || e.inputmode === 'numeric' ||
+         /verification|otp|code/i.test(e.aria_label ?? '') || /otp|code/i.test(e.placeholder ?? ''))
+      );
+    } else if (tag) {
       matching = elements.filter(e => e.visible && e.enabled && e.tag === tag);
     } else if (ariaHints) {
       matching = elements.filter(e =>
@@ -152,7 +201,7 @@ function trySemanticType(elements, instrLower) {
         e.visible && e.enabled && (e.type === htmlType || (role && e.role === role))
       );
     }
-    if (matching.length === 1) return { el: matching[0], reason: `Semantic type (${tag ?? htmlType})` };
+    if (matching.length === 1) return { el: matching[0], reason: `Semantic type (${isOtp ? 'otp' : (tag ?? htmlType)})` };
   }
   return null;
 }
@@ -312,14 +361,15 @@ async function ensureDomSnapshot(page) {
 async function resolveInstruction(page, instruction, treeText) {
   const pageUrl    = page.url();
   const instrLower = instruction.toLowerCase();
+  const intendedAction = inferIntendedAction(instrLower);
   const elements   = elementStore.elements;
-  const currentUids = elements.map(e => e.uid);
+  const currentUids = elements.filter(e => e.visible && e.enabled).map(e => e.uid);
 
   let resolution = null;
   let gateResult = null;
 
   // ── L1: Failure cache ─────────────────────────────────────────────────────
-  if (isKnownFailure(instruction)) {
+  if (isKnownFailure(instruction, pageUrl)) {
     logger.stage(6, '⚡ Failure cache — instruction previously failed, skipping LLM');
     return { resolution: null, gateResult: null, source: 'failure-cache', candidates: [] };
   }
@@ -341,7 +391,7 @@ async function resolveInstruction(page, instruction, treeText) {
     const cacheHit = lookupResolution(pageUrl, instruction, currentUids);
     if (cacheHit) {
       const resolvedEl = elements.find(e => e.uid === cacheHit.uid);
-      if (resolvedEl) {
+      if (resolvedEl && isElementCompatibleWithAction(resolvedEl, intendedAction)) {
         const src = cacheHit.source ?? 'cache';
         logger.stage(6, `⚡ Cache [${src}] → ${cacheHit.uid} @ conf ${cacheHit.confidence}`);
         resolution = { match: 'single', target_uid: cacheHit.uid, confidence: cacheHit.confidence, reason: `Cache hit (${src})` };
@@ -350,6 +400,7 @@ async function resolveInstruction(page, instruction, treeText) {
           const isPrewarm = src.includes('prewarm');
           return { resolution, gateResult, source: isPrewarm ? 'prewarm' : (src.includes('url-disk') ? 'url-disk-cache' : 'session-cache'), candidates: [resolvedEl] };
         }
+        resolution = null;
       }
     }
   }
@@ -357,26 +408,28 @@ async function resolveInstruction(page, instruction, treeText) {
   // ── L2A: Cross-URL pattern library ───────────────────────────────────────
   if (!resolution) {
     const patMatch = lookupPattern(instruction, elements);
-    if (patMatch) {
+    if (patMatch && isElementCompatibleWithAction(patMatch.element, intendedAction)) {
       logger.stage(6, `⚡ Pattern-library → ${patMatch.element.uid} (score=${patMatch.score.toFixed(2)})`);
       resolution = { match: 'single', target_uid: patMatch.element.uid, confidence: Math.min(0.92, 0.80 + patMatch.score * 0.04), reason: `Pattern (score=${patMatch.score.toFixed(2)})` };
       gateResult = evaluateConfidence(resolution, 1, [patMatch.element], elements, sessionContext, instruction);
       if (gateResult.decision !== GATE_DECISION.ASK_USER) {
         return { resolution, gateResult, source: 'pattern-library', candidates: [patMatch.element] };
       }
+      resolution = null;
     }
   }
 
   // ── L2B: Domain cache fingerprint ────────────────────────────────────────
   if (!resolution) {
     const domEl = tryDomainFingerprint(pageUrl, instruction, elements);
-    if (domEl) {
+    if (domEl && isElementCompatibleWithAction(domEl, intendedAction)) {
       logger.stage(6, `⚡ Domain-fingerprint → ${domEl.uid}`);
       resolution = { match: 'single', target_uid: domEl.uid, confidence: 0.85, reason: 'Domain fingerprint match' };
       gateResult = evaluateConfidence(resolution, 1, [domEl], elements, sessionContext, instruction);
       if (gateResult.decision !== GATE_DECISION.ASK_USER) {
         return { resolution, gateResult, source: 'domain-cache', candidates: [domEl] };
       }
+      resolution = null;
     }
   }
 
@@ -385,13 +438,14 @@ async function resolveInstruction(page, instruction, treeText) {
     const vecHit = lookupVectorInstruction(instruction, currentUids);
     if (vecHit) {
       const el = elements.find(e => e.uid === vecHit.uid);
-      if (el) {
+      if (el && isElementCompatibleWithAction(el, intendedAction)) {
         logger.stage(6, `⚡ Vector-instruction → ${vecHit.uid} (sim=${vecHit.similarity})`);
         resolution = { match: 'single', target_uid: vecHit.uid, confidence: +Math.min(0.91, 0.78 + vecHit.similarity * 0.15).toFixed(2), reason: `Vector instruction match (sim=${vecHit.similarity})` };
         gateResult = evaluateConfidence(resolution, 1, [el], elements, sessionContext, instruction);
         if (gateResult.decision !== GATE_DECISION.ASK_USER) {
           return { resolution, gateResult, source: 'vector-instr', candidates: [el] };
         }
+        resolution = null;
       }
     }
   }
@@ -401,13 +455,14 @@ async function resolveInstruction(page, instruction, treeText) {
     const vecLabel = lookupVectorLabel(instruction, pageUrl);
     if (vecLabel) {
       const el = elements.find(e => e.uid === vecLabel.uid);
-      if (el) {
+      if (el && isElementCompatibleWithAction(el, intendedAction)) {
         logger.stage(6, `⚡ Vector-label → ${vecLabel.uid} (sim=${vecLabel.similarity})`);
         resolution = { match: 'single', target_uid: vecLabel.uid, confidence: +Math.min(0.87, 0.72 + vecLabel.similarity * 0.18).toFixed(2), reason: `Vector label match (sim=${vecLabel.similarity})` };
         gateResult = evaluateConfidence(resolution, 1, [el], elements, sessionContext, instruction);
         if (gateResult.decision !== GATE_DECISION.ASK_USER) {
           return { resolution, gateResult, source: 'vector-label', candidates: [el] };
         }
+        resolution = null;
       }
     }
   }
@@ -534,16 +589,44 @@ async function resolveInstruction(page, instruction, treeText) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// runStep — primary multi-step API (uses shared browser session)
+// runAtomicStep — executes a single normalized atomic instruction
 // ─────────────────────────────────────────────────────────────────────────────
-export async function runStep(instruction, options = {}) {
+async function runAtomicStep(instruction, options = {}) {
   const { execute = true } = options;
-  const page = getActivePage();
-  if (!page) throw new Error('No browser page open. Call openUrl() first.');
-
   const startTime = Date.now();
   logger.info('───────────────────────────────────────────────────────', null);
   logger.info(`Step: "${instruction}"`, null);
+
+  // Support inline URL navigation ("go to https://...", "open https://...") even before a page is open
+  const navMatch = instruction.trim().match(/^(?:go\s+to|navigate\s+to|open|visit)\s+(https?:\/\/\S+|[a-z0-9.-]+\.[a-z]{2,}\S*)$/i);
+  if (navMatch) {
+    let targetUrl = navMatch[1].trim();
+    if (!/^https?:\/\//i.test(targetUrl)) targetUrl = 'https://' + targetUrl;
+    try {
+      if (execute) {
+        await openUrl(targetUrl, { headless: process.env.HEADLESS !== 'false' });
+      }
+      const elapsed = Date.now() - startTime;
+      recordResolution('global-action', elapsed);
+      return {
+        outcome: execute ? 'success' : 'dry_run',
+        resolution: { match: 'single', target_uid: 'browser_url', confidence: 1.0, reason: `Navigated to ${targetUrl}` },
+        execution: { success: true, action: 'navigate', value: targetUrl },
+        elapsed,
+      };
+    } catch (err) {
+      return { outcome: 'error', message: `Navigation failed: ${err.message}`, elapsed: Date.now() - startTime };
+    }
+  }
+
+  const page = getActivePage();
+  if (!page) {
+    return {
+      outcome: 'error',
+      message: 'No browser page open. Enter a URL in the top bar or start with "open https://...".',
+      elapsed: Date.now() - startTime,
+    };
+  }
 
   try {
     // Global actions bypass all caching
@@ -552,40 +635,64 @@ export async function runStep(instruction, options = {}) {
       const elapsed = Date.now() - startTime;
       logger.info(`Step done (GLOBAL ACTION) in ${elapsed}ms`, null);
       recordResolution('global-action', elapsed);
-      return { outcome: 'success', resolution: { match: 'global', confidence: 1 }, execution: globalAction, elapsed };
+      return {
+        outcome: execute ? 'success' : 'dry_run',
+        resolution: { match: 'global', target_uid: 'window', confidence: 1.0, reason: `Global action (${globalAction.action})` },
+        execution: globalAction,
+        elapsed,
+      };
     }
 
     // Layer 5: Ensure DOM snapshot (reuse if no structural mutations)
-    const treeText = await ensureDomSnapshot(page);
-    const pageUrl  = page.url();
+    let treeText = await ensureDomSnapshot(page);
+    let pageUrl  = page.url();
 
     // Try all cache layers + fast-paths + LLM
-    const { resolution, gateResult, source, candidates } = await resolveInstruction(page, instruction, treeText);
+    let { resolution, gateResult, source, candidates } = await resolveInstruction(page, instruction, treeText);
 
     // Failure cache hit
     if (source === 'failure-cache') {
       const elapsed = Date.now() - startTime;
       recordResolution('failure-cache', elapsed);
-      return { outcome: 'ask_user', message: 'Previously failed — please rephrase.', candidates: [], elapsed };
+      return { outcome: 'ask_user', message: 'Previously failed on this page — please rephrase.', candidates: [], elapsed };
     }
 
-    // Ask user
+    // Ask user / unresolvable
     if (!gateResult || gateResult.decision === GATE_DECISION.ASK_USER) {
-      cacheFailure(instruction);
+      cacheFailure(instruction, pageUrl);
       const elapsed = Date.now() - startTime;
       recordResolution('ask-user', elapsed);
-      return { outcome: 'ask_user', resolution, message: gateResult?.message ?? 'Could not resolve', candidates, elapsed };
+      return { outcome: 'ask_user', resolution, message: gateResult?.message ?? 'Could not resolve element', candidates, elapsed };
     }
 
-    const resolvedUid = resolution.target_uid;
-    const resolvedEl  = elementStore.elements.find(e => e.uid === resolvedUid);
-    if (!resolvedEl) {
-      return { outcome: 'error', message: `Resolved UID ${resolvedUid} missing from DOM`, elapsed: Date.now() - startTime };
-    }
+    let resolvedUid = resolution.target_uid;
+    let resolvedEl  = elementStore.elements.find(e => e.uid === resolvedUid);
+    let validation  = resolvedEl ? await validateBeforeExecution(page, resolvedEl) : { valid: false, reason: `Resolved UID ${resolvedUid} missing from DOM` };
 
-    const validation = await validateBeforeExecution(page, resolvedEl);
+    // Self-heal once if DOM snapshot or cache was stale (e.g. SPA transition just completed)
     if (!validation.valid) {
-      return { outcome: 'validation_failed', resolution, message: validation.reason, elapsed: Date.now() - startTime };
+      logger.warn(`Stale DOM/cache detected (${validation.reason}) — refreshing DOM snapshot and retrying once...`, null, 8);
+      clearDOMSnapshot(pageUrl);
+      clearDOMSnapshot(page.url());
+      invalidateResolutionCache(pageUrl);
+      await page.waitForTimeout(300).catch(() => null);
+
+      treeText = await ensureDomSnapshot(page);
+      pageUrl  = page.url();
+      ({ resolution, gateResult, source, candidates } = await resolveInstruction(page, instruction, treeText));
+
+      if (!gateResult || gateResult.decision === GATE_DECISION.ASK_USER || !resolution?.target_uid) {
+        return { outcome: 'ask_user', resolution, message: gateResult?.message ?? validation.reason, candidates, elapsed: Date.now() - startTime };
+      }
+      resolvedUid = resolution.target_uid;
+      resolvedEl  = elementStore.elements.find(e => e.uid === resolvedUid);
+      if (!resolvedEl) {
+        return { outcome: 'error', message: `Resolved UID ${resolvedUid} missing from refreshed DOM`, elapsed: Date.now() - startTime };
+      }
+      validation = await validateBeforeExecution(page, resolvedEl);
+      if (!validation.valid) {
+        return { outcome: 'validation_failed', resolution, message: validation.reason, elapsed: Date.now() - startTime };
+      }
     }
 
     if (!execute) {
@@ -602,50 +709,154 @@ export async function runStep(instruction, options = {}) {
       sessionContext.lastActionType     = execResult.action       || null;
       sessionContext.lastInteractedUID  = resolvedUid;
 
-      // Store to all caches (LLM results get full propagation; fast-paths get partial)
       if (source === 'llm') {
         propagateToAllCaches(pageUrl, instruction, resolvedEl, resolution, execResult.action, candidates);
       } else {
-        // Even fast-path results: ensure session + URL disk are populated for next visit
         cacheResolution(pageUrl, instruction, resolvedUid, resolution.confidence, execResult.action);
-        // Index into vector cache for future semantic matching
         indexInstruction(instruction, resolvedUid, { tag: resolvedEl.tag, inputType: resolvedEl.type }, pageUrl);
-        // Grow pattern library if confidence qualifies
         storePattern(instruction, resolvedEl, resolution.confidence);
       }
 
-      // Layer 3: Spatial pre-warming (non-blocking)
       prewarmNeighbours(pageUrl, resolvedEl, elementStore.elements);
 
-      // Layer 5: DOM invalidation after click
       if (execResult.action === 'click') {
+        await new Promise(r => setTimeout(r, 250));
+        const newUrl = page.url();
         const likelyNavigates =
+          newUrl !== pageUrl ||
           (resolvedEl.tag === 'a' && resolvedEl.href) ||
           resolvedEl.type === 'submit' ||
-          /\b(login|log in|sign in|signup|register|submit|checkout|next|continue|proceed)\b/i.test(instruction);
+          /\b(login|log in|sign in|signup|register|submit|checkout|next|continue|proceed|get started|send code|verify)\b/i.test(instruction);
         if (likelyNavigates) {
           clearDOMSnapshot(pageUrl);
-          invalidateResolutionCache(pageUrl);
-        } else {
-          // Wait briefly for MutationObserver to detect structural changes
-          await new Promise(r => setTimeout(r, 250));
-          if (structuralMutationCount() > 0) {
-            clearDOMSnapshot(pageUrl);
-          }
-          // else: keep snapshot — DOM didn't change structurally
+          clearDOMSnapshot(newUrl);
+          if (newUrl !== pageUrl) invalidateResolutionCache(pageUrl);
+        } else if (structuralMutationCount() > 0) {
+          clearDOMSnapshot(pageUrl);
         }
+      } else if (execResult.action === 'type') {
+        // Typing can enable previously disabled submit buttons (e.g. Send code / Verify) — refresh snapshot state!
+        clearDOMSnapshot(pageUrl);
       }
-      // Type actions: NEVER clear DOM snapshot
     }
 
     recordResolution(source, elapsed);
     logger.info(`Step done (${execResult.success ? 'SUCCESS' : 'FAILED'}) in ${elapsed}ms [${source}]`, null);
-    return { outcome: execResult.success ? 'success' : 'error', resolution, execution: execResult, elapsed, source };
+    return {
+      outcome: execResult.success ? 'success' : 'error',
+      resolution,
+      execution: execResult,
+      message: execResult.success ? undefined : (execResult.error ?? 'Execution failed'),
+      elapsed,
+      source,
+    };
 
   } catch (err) {
     logger.error(`Step error: ${err.message}`, null);
     return { outcome: 'error', message: err.message, elapsed: Date.now() - startTime };
   }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// runBatch — decomposes layman/multi-command input and executes ALL steps,
+//            collecting per-step results and errors without aborting mid-flow
+// ─────────────────────────────────────────────────────────────────────────────
+export async function runBatch(rawInstruction, options = {}) {
+  const {
+    execute = true,
+    stopOnError = false,
+    onPlan = null,
+    onStepStart = null,
+    onStepDone = null,
+  } = options;
+
+  const batchStart = Date.now();
+  const { steps, source: plannerSource } = await planInstructionSteps(rawInstruction);
+
+  if (steps.length === 0) {
+    return { steps: [], plannerSource, results: [], passedCount: 0, failedCount: 0, elapsed: 0 };
+  }
+
+  if (onPlan) await onPlan({ steps, plannerSource });
+
+  const results = [];
+  let passedCount = 0;
+  let failedCount = 0;
+
+  for (let i = 0; i < steps.length; i++) {
+    const step = steps[i];
+    if (onStepStart) await onStepStart({ index: i, total: steps.length, step });
+
+    const result = await runAtomicStep(step, { execute });
+    results.push({ step, result });
+
+    if (result.outcome === 'success' || result.outcome === 'dry_run') {
+      passedCount++;
+    } else {
+      failedCount++;
+    }
+
+    if (onStepDone) await onStepDone({ index: i, total: steps.length, step, result });
+
+    if (stopOnError && result.outcome !== 'success' && result.outcome !== 'dry_run') {
+      break;
+    }
+
+    const page = getActivePage();
+    if (execute && page && i < steps.length - 1) {
+      await page.waitForTimeout(350).catch(() => null);
+    }
+  }
+
+  return {
+    steps,
+    plannerSource,
+    results,
+    passedCount,
+    failedCount,
+    elapsed: Date.now() - batchStart,
+  };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// runStep — backwards-compatible API (runs single or multi-command batch)
+// ─────────────────────────────────────────────────────────────────────────────
+export async function runStep(instruction, options = {}) {
+  const { execute = true, stopOnError = false } = options;
+  const batch = await runBatch(instruction, { execute, stopOnError });
+
+  if (batch.results.length === 0) {
+    return { outcome: 'error', message: 'Empty instruction', elapsed: 0 };
+  }
+  if (batch.results.length === 1) {
+    return batch.results[0].result;
+  }
+
+  const last = batch.results[batch.results.length - 1].result;
+  const stepSummaries = batch.results.map(({ step, result }, idx) =>
+    `[${idx + 1}] ${step} → ${result.outcome}`
+  );
+  const errors = batch.results
+    .map(({ step, result }, idx) =>
+      (result.outcome !== 'success' && result.outcome !== 'dry_run')
+        ? `Step ${idx + 1} ("${step}"): ${result.message ?? result.outcome}`
+        : null
+    )
+    .filter(Boolean);
+
+  return {
+    outcome: batch.failedCount === 0 ? (execute ? 'success' : 'dry_run') : (batch.passedCount > 0 ? 'partial' : last.outcome),
+    resolution: {
+      match: 'single',
+      target_uid: last.resolution?.target_uid ?? 'batch',
+      confidence: last.resolution?.confidence ?? 0.95,
+      reason: `${batch.passedCount}/${batch.steps.length} passed: ${stepSummaries.join(' | ')}`,
+    },
+    execution: last.execution,
+    message: errors.length > 0 ? errors.join(' ; ') : undefined,
+    batch,
+    elapsed: batch.elapsed,
+  };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

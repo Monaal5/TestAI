@@ -1,6 +1,6 @@
 // server/index.js
-// WebSocket + Express server for the UI Engine web interface.
-// Streams Playwright screenshots to the browser and runs NLP pipeline steps.
+// WebSocket + Express server for the TestPilotAI web interface.
+// Streams Playwright screenshots, multi-command layman plans, per-step results, and error summaries.
 
 import 'dotenv/config';
 import express     from 'express';
@@ -8,7 +8,7 @@ import { WebSocketServer } from 'ws';
 import { createServer }   from 'http';
 import { fileURLToPath }  from 'url';
 import { dirname, join }  from 'path';
-import { openUrl, runStep, closeBrowser, getActivePage } from '../src/orchestrator.js';
+import { openUrl, runBatch, closeBrowser, getActivePage } from '../src/orchestrator.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PORT      = parseInt(process.env.UI_PORT ?? '3000', 10);
@@ -38,35 +38,58 @@ async function pushScreenshot(ws) {
   } catch { /* page may have closed */ }
 }
 
-function formatResult(result, instruction) {
+function formatResult(result, instruction, stepIndex = null, totalSteps = null) {
+  const base = {
+    instruction,
+    stepIndex,
+    totalSteps,
+    elapsed: result.elapsed,
+  };
+
   if (result.outcome === 'success') {
     return {
+      ...base,
       status:     'success',
-      instruction,
       element:    result.resolution?.target_uid,
       confidence: result.resolution?.confidence,
       reason:     result.resolution?.reason,
       action:     result.execution?.action,
       value:      result.execution?.value,
-      elapsed:    result.elapsed,
+      warning:    result.execution?.warning,
     };
   }
   if (result.outcome === 'dry_run') {
-    return { status: 'dry_run', instruction, element: result.resolution?.target_uid,
-      confidence: result.resolution?.confidence, reason: result.resolution?.reason, elapsed: result.elapsed };
+    return {
+      ...base,
+      status:     'dry_run',
+      element:    result.resolution?.target_uid,
+      confidence: result.resolution?.confidence,
+      reason:     result.resolution?.reason,
+    };
   }
   if (result.outcome === 'ask_user') {
-    return { status: 'ask_user', instruction, message: result.message,
-      hint: result.resolution?.disambiguation_hint, elapsed: result.elapsed };
+    return {
+      ...base,
+      status:  'ask_user',
+      message: result.message,
+      reason:  result.resolution?.reason,
+      hint:    result.resolution?.disambiguation_hint,
+    };
   }
-  return { status: result.outcome, instruction, message: result.message, elapsed: result.elapsed };
+  return {
+    ...base,
+    status:  result.outcome ?? 'error',
+    element: result.resolution?.target_uid,
+    reason:  result.resolution?.reason,
+    message: result.message ?? result.execution?.error ?? 'Step failed',
+  };
 }
 
 // ── WebSocket handler ─────────────────────────────────────────────────────────
 
 wss.on('connection', (ws) => {
   console.log('[WS] Client connected');
-  send(ws, { type: 'ready', message: 'Connected to UI Engine. Enter a URL to begin.' });
+  send(ws, { type: 'ready', message: 'Connected to TestPilotAI. Enter a URL above or include "open https://..." in your commands.' });
 
   ws.on('message', async (raw) => {
     let msg;
@@ -91,25 +114,62 @@ wss.on('connection', (ws) => {
       send(ws, { type: 'loading', loading: false });
     }
 
-    // ── RUN STEP ──────────────────────────────────────────────────────────────
+    // ── RUN SINGLE OR MULTI-COMMAND LAYMAN BATCH ──────────────────────────────
     if (msg.type === 'step') {
-      const page = getActivePage();
-      if (!page) {
-        send(ws, { type: 'log', level: 'error', message: 'No page open. Enter a URL first.' });
-        return;
-      }
-
       send(ws, { type: 'loading', loading: true });
-      send(ws, { type: 'log', level: 'info', message: `Running: "${msg.instruction}"` });
 
-      // Poll screenshots while pipeline runs
       const poll = setInterval(() => pushScreenshot(ws), 700);
 
       try {
-        const result = await runStep(msg.instruction, { execute: !msg.dryRun });
+        const batch = await runBatch(msg.instruction, {
+          execute: !msg.dryRun,
+          stopOnError: false,
+          onPlan: ({ steps, plannerSource }) => {
+            if (steps.length > 1) {
+              send(ws, { type: 'plan', steps, plannerSource });
+            }
+          },
+          onStepStart: ({ index, total, step }) => {
+            const prefix = total > 1 ? `[Step ${index + 1}/${total}] ` : '';
+            send(ws, { type: 'log', level: 'info', message: `${prefix}Running: "${step}"` });
+          },
+          onStepDone: async ({ index, total, step, result }) => {
+            if (result.execution?.action === 'navigate' && getActivePage()) {
+              send(ws, { type: 'opened', url: getActivePage().url() });
+            }
+            await pushScreenshot(ws);
+            send(ws, {
+              type: 'result',
+              result: formatResult(result, step, total > 1 ? index + 1 : null, total > 1 ? total : null),
+            });
+          },
+        });
+
         clearInterval(poll);
         await pushScreenshot(ws);
-        send(ws, { type: 'result', result: formatResult(result, msg.instruction) });
+
+        if (batch.steps.length > 1) {
+          send(ws, {
+            type: 'batch_summary',
+            summary: {
+              total:   batch.steps.length,
+              passed:  batch.passedCount,
+              failed:  batch.failedCount,
+              elapsed: batch.elapsed,
+              items:   batch.results.map(({ step, result }, idx) => ({
+                index:   idx + 1,
+                step,
+                status:  result.outcome,
+                action:  result.execution?.action ?? null,
+                value:   result.execution?.value ?? null,
+                message: result.outcome === 'success' || result.outcome === 'dry_run'
+                  ? (result.resolution?.reason ?? 'OK')
+                  : (result.message ?? result.resolution?.reason ?? 'Failed'),
+                elapsed: result.elapsed,
+              })),
+            },
+          });
+        }
       } catch (err) {
         clearInterval(poll);
         send(ws, { type: 'result', result: { status: 'error', instruction: msg.instruction, message: err.message } });
@@ -121,7 +181,7 @@ wss.on('connection', (ws) => {
     if (msg.type === 'refresh') {
       const page = getActivePage();
       if (!page) return;
-      
+
       const url = page.url();
       send(ws, { type: 'loading', loading: true });
       send(ws, { type: 'log', level: 'info', message: `Refreshing: ${url}` });
@@ -156,5 +216,5 @@ wss.on('connection', (ws) => {
 });
 
 server.listen(PORT, () => {
-  console.log(`\n  🚀  UI Engine running at  http://localhost:${PORT}\n`);
+  console.log(`\n  🚀  TestPilotAI running at  http://localhost:${PORT}\n`);
 });

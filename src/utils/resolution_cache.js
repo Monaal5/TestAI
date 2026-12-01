@@ -197,9 +197,10 @@ function jaccard(setA, setB) {
 }
 
 // ── Token-subset match ────────────────────────────────────────────────────────
-// Returns true if ALL tokens of querySet are contained within cachedSet
+// Returns true ONLY if query has ≥2 tokens, covers ≥60% of cached tokens, and all query tokens exist in cachedSet
 function isSubset(querySet, cachedSet) {
-  if (querySet.size === 0) return false;
+  if (querySet.size < 2 || cachedSet.size === 0) return false;
+  if (querySet.size / cachedSet.size < 0.6) return false;
   for (const t of querySet) if (!cachedSet.has(t)) return false;
   return true;
 }
@@ -307,15 +308,15 @@ function flushDomainCache(url) {
   rec.dirty = false;
 }
 
-// ── Failure cache (session-scoped) ────────────────────────────────────────────
-const _failures = new Map(); // canonical → timestamp
+// ── Failure cache (session-scoped per URL) ───────────────────────────────────
+const _failures = new Map(); // `${url}::${canonical}` → timestamp
 
-export function cacheFailure(instruction) {
-  _failures.set(canonicalize(instruction), Date.now());
+export function cacheFailure(instruction, url = '') {
+  _failures.set(`${url}::${canonicalize(instruction)}`, Date.now());
 }
 
-export function isKnownFailure(instruction) {
-  const key = canonicalize(instruction);
+export function isKnownFailure(instruction, url = '') {
+  const key = `${url}::${canonicalize(instruction)}`;
   const ts  = _failures.get(key);
   if (!ts) return false;
   if (Date.now() - ts > MEM_FAIL_TTL_MS) { _failures.delete(key); return false; }
@@ -339,17 +340,17 @@ function tryMatchEntries(entries, queryCanonical, queryTokens, elementUids) {
     // Strategy 1: Exact canonical match
     if (entry.canonical === queryCanonical) {
       if (!elementUids || elementUids.has(entry.uid)) {
-        return { uid: entry.uid, confidence: entry.confidence, matchType: 'exact', source: entry.source ?? 'cache' };
+        return { uid: entry.uid, confidence: entry.confidence, action: entry.action, matchType: 'exact', source: entry.source ?? 'cache' };
       }
     }
 
     const entryTokens = entry.tokens ? new Set(entry.tokens) : tokenSet(entry.canonical ?? '');
 
     // Strategy 3: Token-subset match (all query tokens in cached set)
-    if (queryTokens.size >= 1 && isSubset(queryTokens, entryTokens)) {
+    if (queryTokens.size >= 2 && isSubset(queryTokens, entryTokens)) {
       if (!elementUids || elementUids.has(entry.uid)) {
         const adj = +(entry.confidence * 0.97).toFixed(2); // tiny penalty
-        return { uid: entry.uid, confidence: adj, matchType: 'subset', source: entry.source ?? 'cache' };
+        return { uid: entry.uid, confidence: adj, action: entry.action, matchType: 'subset', source: entry.source ?? 'cache' };
       }
     }
 
@@ -361,7 +362,7 @@ function tryMatchEntries(entries, queryCanonical, queryTokens, elementUids) {
   if (bestJaccard >= JACCARD_THRESHOLD && bestEntry) {
     if (!elementUids || elementUids.has(bestEntry.uid)) {
       const adj = +(bestEntry.confidence * bestJaccard).toFixed(2);
-      return { uid: bestEntry.uid, confidence: adj, matchType: 'fuzzy', similarity: +bestJaccard.toFixed(2), source: bestEntry.source ?? 'cache' };
+      return { uid: bestEntry.uid, confidence: adj, action: bestEntry.action, matchType: 'fuzzy', similarity: +bestJaccard.toFixed(2), source: bestEntry.source ?? 'cache' };
     }
   }
 
@@ -380,28 +381,31 @@ export function lookupResolution(url, instruction, currentUids = null) {
   const qCanonical = canonicalize(instruction);
   const qTokens    = tokenSet(qCanonical);
   const uidSet     = currentUids ? new Set(currentUids) : null;
+  const sessionPrefix = `${url}::`;
 
-  // ── Scope A: Session cache ─────────────────────────────────────────────────
+  // ── Scope A: Session cache (scoped per URL) ────────────────────────────────
   {
-    const hit = _session.get(qCanonical);
+    const hit = _session.get(sessionPrefix + qCanonical);
     if (hit && (!uidSet || uidSet.has(hit.uid))) {
       return { ...hit, matchType: 'session-exact', source: hit.prewarmed ? 'prewarm' : 'session' };
     }
-    // Fuzzy over session
+    // Fuzzy over session entries for this URL only
     let bestSim = 0, bestHit = null;
-    for (const [cachedKey, cached] of _session) {
+    for (const [fullKey, cached] of _session) {
+      if (!fullKey.startsWith(sessionPrefix)) continue;
       if (uidSet && !uidSet.has(cached.uid)) continue;
+      const cachedKey = fullKey.slice(sessionPrefix.length);
       const cTokens = tokenSet(cachedKey);
       if (isSubset(qTokens, cTokens)) {
         const adj = +(cached.confidence * 0.97).toFixed(2);
-        return { uid: cached.uid, confidence: adj, matchType: 'session-subset', source: 'session' };
+        return { uid: cached.uid, confidence: adj, action: cached.action, matchType: 'session-subset', source: 'session' };
       }
       const sim = jaccard(qTokens, cTokens);
       if (sim > bestSim) { bestSim = sim; bestHit = cached; }
     }
     if (bestSim >= JACCARD_THRESHOLD && bestHit) {
       const adj = +(bestHit.confidence * bestSim).toFixed(2);
-      return { uid: bestHit.uid, confidence: adj, matchType: 'session-fuzzy', similarity: +bestSim.toFixed(2), source: 'session' };
+      return { uid: bestHit.uid, confidence: adj, action: bestHit.action, matchType: 'session-fuzzy', similarity: +bestSim.toFixed(2), source: 'session' };
     }
   }
 
@@ -440,7 +444,7 @@ export function cacheResolution(url, instruction, uid, confidence, action = 'cli
   const entry     = { canonical, tokens, uid, confidence, action, timestamp: now, source: opts.prewarmed ? 'prewarm' : 'llm' };
 
   // ── Scope A: Session cache ─────────────────────────────────────────────────
-  _session.set(canonical, { uid, confidence, action, prewarmed: opts.prewarmed ?? false });
+  _session.set(`${url}::${canonical}`, { uid, confidence, action, prewarmed: opts.prewarmed ?? false });
 
   // ── Scope B: URL disk cache ────────────────────────────────────────────────
   const urlRec = loadUrlCache(url);
@@ -500,9 +504,10 @@ export function lookupDomainFingerprints(url, instruction) {
  */
 export function prewarmSession(url, instruction, uid, confidence) {
   const canonical = canonicalize(instruction);
+  const sKey = `${url}::${canonical}`;
   // Only write if no better entry already exists
-  if (!_session.has(canonical)) {
-    _session.set(canonical, { uid, confidence, action: 'unknown', prewarmed: true });
+  if (!_session.has(sKey)) {
+    _session.set(sKey, { uid, confidence, action: 'unknown', prewarmed: true });
   }
   // Also write to URL disk cache with prewarm flag
   cacheResolution(url, instruction, uid, confidence, 'unknown', { prewarmed: true });

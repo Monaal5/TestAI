@@ -17,9 +17,12 @@ const HOVER_KEYWORDS  = new Set(['hover']); // 'mouse over' handled differently
  * @returns {'click'|'type'|'select'|'hover'|'focus'}
  */
 function detectAction(instruction) {
-  const lower = instruction.toLowerCase();
+  const lower = instruction.toLowerCase().trim();
   const firstWord = lower.split(/\s+/)[0];
-  
+
+  if (firstWord === 'add' && (/\d{3,}|@|["']/.test(lower) || /\b(phone|mobile|email|password|otp|code|pin|name|age|city|username)\b/.test(lower))) {
+    return 'type';
+  }
   if (TYPE_KEYWORDS.has(firstWord))   return 'type';
   if (SELECT_KEYWORDS.has(firstWord)) return 'select';
   if (CLICK_KEYWORDS.has(firstWord))  return 'click';
@@ -36,30 +39,67 @@ function detectAction(instruction) {
   return 'click';
 }
 
+const BARE_FIELD_NAMES = /^(?:the\s+|my\s+|your\s+)?(?:phone(?:\s+number)?|mobile(?:\s+number)?|telephone|otp(?:\s+code)?|verification\s+code|code|pin|email(?:\s+address)?|username|user\s+name|password|passcode|name|full\s+name|first\s+name|last\s+name|age|city|address|search(?:\s+box|\s+field)?)(?:\s+(?:field|box|input))?$/i;
+
 /**
  * Extract value/text to type or select from instruction.
- * Looks for quoted strings first, then words following action verbs.
- * Note: The executor only needs this for TYPE actions.
+ * Looks for quoted strings first, then explicit prepositions, then "<verb> <field> <value>".
  *
  * @param {string} instruction
+ * @param {Object} [element]
  * @returns {string|null}
  */
-function extractValue(instruction) {
-  // Quoted string (e.g., type "hello world")
+function extractValue(instruction, element = null) {
+  // 1. Quoted string (e.g., type "hello world")
   const quoted = instruction.match(/["']([^"']+)["']/);
   if (quoted) return quoted[1];
 
-  // Pattern: "type X into" or "enter X in"
+  // 2. Explicit preposition: "type X into the Y field" / "enter X in email"
+  const prepMatch = instruction.match(/^(?:type|tupe|tyep|typ|types|enter|write|wrtie|fill(?:\s+in)?|fil|input|put|paste|insert|add)\s+(.+?)\s+(?:in|into|to|on|at)\s+(?:the\s+|my\s+|a\s+)?[a-z]/i);
+  if (prepMatch) {
+    const candidate = prepMatch[1].trim();
+    if (!BARE_FIELD_NAMES.test(candidate)) return normalizeForElement(candidate, element);
+  }
+
+  // 3. "<verb> <field label> <value>" without preposition (e.g., "add phone number 9805926090", "type otp 123456")
+  const fieldPrefixMatch = instruction.match(
+    /^(?:type|tupe|tyep|typ|types|enter|write|wrtie|fill(?:\s+in)?|fil|input|put|paste|insert|add)\s+(?:the\s+|my\s+|your\s+)?(?:phone(?:\s+number)?|mobile(?:\s+number)?|telephone|otp(?:\s+code)?|verification\s+code|code|pin|email(?:\s+address)?|username|user\s+name|password|passcode|full\s+name|first\s+name|last\s+name|name|age|city)\s*(?::|=|-)?\s+(.+)$/i
+  );
+  if (fieldPrefixMatch) {
+    const candidate = fieldPrefixMatch[1].trim();
+    if (candidate && !BARE_FIELD_NAMES.test(candidate)) {
+      return normalizeForElement(candidate, element);
+    }
+  }
+
+  // 4. General "<verb> <value>" (e.g., "type 9805926090", "type 123456", "search dentist")
   const patterns = [
-    /(?:type|enter|write|fill in|input|put|paste)\s+(.+?)(?:\s+(?:in|into|to|at)\s+|$)/i,
-    /(?:search for|search)\s+(.+?)(?:\s+in\s+|$)/i,
+    /^(?:type|tupe|tyep|typ|types|enter|write|wrtie|fill(?:\s+in)?|fil|input|put|paste|insert|add)\s+(.+)$/i,
+    /^(?:search for|search)\s+(.+?)(?:\s+in\s+.*|$)/i,
   ];
   for (const pattern of patterns) {
-    const match = instruction.match(pattern);
-    if (match) return match[1].trim();
+    const match = instruction.trim().match(pattern);
+    if (match) {
+      const candidate = match[1].trim();
+      // Guard against "type phone number" / "type email" with no actual value
+      if (BARE_FIELD_NAMES.test(candidate)) return null;
+      return normalizeForElement(candidate, element);
+    }
   }
 
   return null;
+}
+
+function normalizeForElement(value, element) {
+  if (!value || !element) return value;
+  const maxLen = element.maxLength;
+  // If tel/10-digit input already provides a static country code UI (maxLength 10 or 11), strip leading +91
+  if ((element.type === 'tel' || maxLen === 10 || maxLen === 11) && /^\+91[\s-]*(\d{10})$/.test(value)) {
+    if (!maxLen || value.length > maxLen) {
+      return value.replace(/^\+91[\s-]*/, '');
+    }
+  }
+  return value;
 }
 
 /**
@@ -127,7 +167,7 @@ export async function executeAction(page, element, instruction, options = {}) {
 
       // ── TYPE ─────────────────────────────────────────────────────────────
       case 'type': {
-        const value = options.typeValue ?? extractValue(instruction);
+        const value = options.typeValue ?? extractValue(instruction, element);
         const locator = page.locator(`[data-qaby-uid="${uid}"]`).first();
         if (!value) {
           logger.warn(`TYPE action but no value found in instruction: "${instruction}"`, null, 9);
